@@ -67,7 +67,7 @@ Action:
 
 Current dataset: v2, `python src/data_gen.py` (500 episodes per task, one unique layout each). v1 (200 episodes, only ~49 layouts per task) is superseded. See `docs/results.md`.
 
-## 4. Status and plan (updated 2026-10-20)
+## 4. Status and plan (updated 2026-12-10)
 
 Direction: the proposal's design, **one frozen Qwen as both planner (full depth) and executor (first k layers + head)**. Dated results with numbers: `docs/results.md`.
 
@@ -79,6 +79,8 @@ Direction: the proposal's design, **one frozen Qwen as both planner (full depth)
 - Dropped: language-specified single goals (side branch, 2026-10-18; small encoders matched Qwen). Code removed 2026-10-20; it is in git history.
 
 **Done 2026-10-20 (core):** compute accounting and the split-model baseline (`src/compute_cost.py`, results log). Fast path + occasional reasoning is ~37x faster than reasoning before every move; reasoning is 98% of the time. A separate Qwen3-0.6B executor matches 1.7B layers 1-16 at ~1/3 the executor FLOPs, so the single model does not win on compute. **Resume-from-layer-k: skipped** (saves at most ~6% of a planner call; the cost is the ~1,400 decoded tokens).
+
+**Done 2026-12-10 (improvements):** (1) Staleness router trained on realistic stale examples (`src/stale_router_realistic.py`): catches the just-finished-subtask case better offline (90 vs. 82%) but does not cut planner calls (7.7 vs. 8.2 per push episode; per step it calls slightly more); 12/20 vs. 9/20 success is within noise. (2) Serving benchmark (`src/serve_bench.py`, vLLM 0.35): sharing one Hugging Face model stalls other robots for up to 134 s at 16 robots; vLLM gives ~9x the throughput (10.4 vs. 1.1 instructions/min), and on vLLM one shared model vs. two models is nearly a wash (the early exit needs a duplicate copy). The engine matters far more than sharing.
 
 Later (improvements, not core): held-out wording for the chain task, more chains per point, the staleness router on chains, larger models.
 
@@ -92,9 +94,10 @@ General cluster reference (partitions, storage, `salloc`/`sbatch`, SSH): [`docs/
 - **Login nodes** (`login1`/`login2`): editing, git, submitting jobs only. **Never run Python, pip, or heavy work there.**
 - **Compute nodes:** reserved via a job. All nodes share the same home directory, so files, the repo, and the conda env persist across sessions. Running processes and `/tmp` do not.
 - **Conda env:** `dpq` (Python 3.11) at `/home/cpsc4880_jnp32/.conda/envs/dpq`. Installed: torch, transformers>=4.51, accelerate, metaworld==3.1.1, gymnasium, numpy, scikit-learn, matplotlib, tqdm. Activate with `module load miniconda && conda activate dpq`.
+- **vLLM env:** `dpq-vllm` (vLLM 0.35.0) at `~/scratch_cpsc4880/cpsc4880_jnp32/ycrc_conda/envs/dpq-vllm`, kept separate so vLLM's torch cannot break `dpq`. It lives on scratch because the class's project storage (where `~/.conda/envs` points) is at its file-count limit; scratch is purged after 60 days unused, so reinstall with `conda create -p <path> python=3.11 && <path>/bin/pip install vllm` if needed. Pass it to jobs with `VLLM=<path>/bin/vllm`.
 - **Claude Code** is installed at `~/.local/bin/claude`.
 - **GitHub:** cluster SSH key added; repo cloned via SSH (`git@github.com:jeet-parikh/dual-path-qwen.git`). Solo for now, so work happens on `main`; still ask before pushing.
-- **Partitions:** `devel` (CPU, 6 h), `gpu_devel` (GPU, 6 h, interactive debugging), `gpu` (RTX 5000 32 GB, 48 h, batch jobs via `sbatch`), `gpu_h200` (141 GB), `day` (CPU, 24 h). The class shares limits: max 6 concurrent GPUs on `gpu`/`gpu_rtx6000`. Request 1 GPU unless told otherwise.
+- **Partitions:** `devel` (CPU, 6 h), `gpu_devel` (GPU, 6 h, interactive debugging; only 1 job per user at a time, but often starts within minutes when `gpu` has a days-long queue), `gpu` (RTX 5000 32 GB, 48 h, batch jobs via `sbatch`), `gpu_h200` (141 GB), `day` (CPU, 24 h). The class shares limits: max 6 concurrent GPUs on `gpu`/`gpu_rtx6000`. Request 1 GPU unless told otherwise.
 - **Storage:** home 125 GB private; `~/scratch_cpsc4880` shared by the class, purged after 60 days (big regenerable files go here, in a personal subfolder); `~/project_cpsc4880` shared and permanent (small things we can't lose). Folder names verified with `ls ~`.
 - **Scratch setup (done):** `~/scratch_cpsc4880/$USER/hf_cache` (Hugging Face model downloads; `HF_HOME` is set in `~/.bashrc`) and `~/scratch_cpsc4880/$USER/outputs`, which the repo's `outputs/` symlink points to.
 
@@ -107,6 +110,7 @@ Kept deliberately simple: no package install, no test framework.
 ```
 docs/      project-overview.md, proposal.md, results.md (dated results log), cluster.md
 src/       common.py (prompts/actions/envs), qwen.py (model loading/features) + one script per pipeline step (run as `python src/<script>.py ...` from the repo root)
+slurm/     sbatch scripts (stale_realistic.sh, serve_bench.sh); submit from the repo root
 figures/   plots used in reports
 outputs/   symlink to ~/scratch_cpsc4880/$USER/outputs (gitignored): data, hidden states, heads, rollouts, logs
 ```

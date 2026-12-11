@@ -395,3 +395,72 @@ Takeaways:
 - **Reasoning dominates the time (98%)**: 2.5 calls × 20 s. The executor is ~1 s per instruction. The lever for speed is fewer or shorter planner calls, not a cheaper executor.
 - **Split-model baseline: a separate Qwen3-0.6B executes as well as 1.7B layers 1–16 (94–96%) at ~1/3 of the executor FLOPs, and the same latency.** On compute, the single model does not beat two models; total FLOPs per instruction would be ~22 vs. 26 TFLOPs (planner cost is shared). What the single model still offers: one set of weights in memory (1.7B vs. 2.3B parameters).
 - Resume-from-layer-k can save at most the planner's prefill through layer 16 (~0.4 of 5.9 TFLOPs per call, ~6%) and only if the planner's prompt starts with the fast path's prompt; the cost is in the ~1,400 decoded tokens.
+
+## 2026-12-10 — Staleness router trained on realistic stale examples (push, layer 16, DAgger heads)
+
+`sbatch slurm/stale_realistic.sh` (job 36725384, `gpu_devel`, RTX 5000 Ada) = `python src/stale_router_realistic.py --model Qwen/Qwen3-1.7B --data outputs/data_d1 --layers 16 --states 40000 --compare outputs/routers/Qwen3-1.7B/stale_layer16.pt`, then `rollout.py --subtask planner --heads-dir outputs/heads/Qwen3-1.7B-subtask-d1 --layers 16 --tasks push-v3 --episodes 20 --stale-router outputs/routers/Qwen3-1.7B-realistic/stale_layer16.pt --stale-threshold 0.8 --cooldown 10` (seeds 10000–10019, same as the 2026-10-18 comparison).
+
+Why: the old router (`stale_router.py`) learns from a state + a *random* wrong subtask. In a real run a stale subtask is almost always the one just finished, so the guess was that it fires too often around subtask changes (8.2 calls per push episode against ~3 subtasks). What changed, and nothing else (same features, head, data, split by episode, checkpoint format):
+- 80% of stale examples are the **previous subtask** (`--p-prev 0.8`). States in the first subtask have none, so overall 56% of stale examples are the previous subtask.
+- States near the expert's switch thresholds (hand–puck 2 cm ± 0.5 cm, height 4/5 cm ± 1 cm, gripper 0.73 ± 0.05) get **weight 0.3**: their label flips on tiny noise. This band is wider than it sounds: 37% of prompts.
+- Base-rate reweighting (`--prior` < 0.5) **off**: in a CPU test it stopped the router from ever firing at threshold 0.8.
+
+80k prompts (55,796 train / 7,796 val / 16,408 test, by episode).
+
+**Offline, realistic test set** (held-out episodes; fresh prompts vs. previous-subtask prompts; both routers scored on the same prompts):
+
+| router | threshold | false alarms on fresh prompts | catches previous-subtask prompts |
+|---|---|---|---|
+| old (random wrong subtask) | 0.5 | 4.0% | 88.8% |
+| new (realistic) | 0.5 | 4.9% | 95.0% |
+| old | 0.8 | 1.0% | 82.1% |
+| new | 0.8 | 1.9% | 89.7% |
+
+**Closed loop, push, layer 16, 20 episodes** (first three rows from 2026-10-18; "calls that changed nothing" = planner answer equals the previous call's answer in the same episode, first call counts as needed; computed from the per-episode `planner_log`):
+
+| planner trigger | success | planner calls / episode | planner correct | calls / episode, successful episodes | avg episode length (steps) | calls that changed nothing |
+|---|---|---|---|---|---|---|
+| every 25 steps | 8/20 | 14.9 | 89% | 7.1 | 365 | 64% |
+| staleness router > 0.8 (old) | 9/20 | 8.2 | 93% | 3.8 | 335 | 43% |
+| hybrid: staleness + every 50 | 10/20 | 11.2 | 93% | 4.1 | 313 | 45% |
+| **realistic-training router > 0.8 (new)** | **12/20** | **7.7** | 87% | 3.5 | 272 | **35%** |
+
+Planner calls per 100 steps: every 25 steps 4.1, old router 2.4, hybrid 3.6, new router 2.8.
+
+Takeaways:
+- **The new router does not fix overplanning.** Calls per episode barely move (8.2 → 7.7; 3.8 → 3.5 in successful episodes), far from the ~3 a perfect trigger would need.
+- **The small drop in calls comes from shorter episodes, not from fewer false alarms.** Per 100 steps the new router calls slightly *more* often (2.8 vs. 2.4), matching its higher offline false-alarm rate (1.9 vs. 1.0% at 0.8). It wastes fewer calls (35 vs. 43% changed nothing) because it is better at catching the real stale case (90 vs. 82%).
+- **Success 12/20 vs. 9/20 is 3 episodes, at the edge of noise for 20 episodes**; not a claim. Calls are the main metric, and on calls the two routers are about the same.
+- Not run (optional follow-ups): threshold 0.6/0.9 for the new router, 40 episodes per router, pick-place.
+
+## 2026-12-10 — Serving benchmark: one shared model vs. two models, Hugging Face vs. vLLM (chain workload)
+
+`sbatch slurm/serve_bench.sh` (job 36734435, `gpu_devel`, one RTX 5000 Ada 32 GB, nothing else on the GPU) = `python src/serve_bench.py --setup <setup> --robots {1, 16} --instructions {8, 16}` for each setup, vLLM setups with `--check-features`. vLLM 0.35.0 in a separate env (`dpq-vllm`). Workload: replayed test chains from `outputs/chain_test` (no simulator; success rates are already measured): per instruction step one reasoning planner call (same prompt and 3,072-token budget as `chain_planner.py`, greedy), then 37 fast-path steps (93 env steps / 2.5 planner calls per instruction, the measured averages). Each robot is a closed loop (next action only after the previous one returns). All runs used the trained chain heads.
+
+| | shared: one Qwen3-1.7B | separate: two models |
+|---|---|---|
+| **Hugging Face** (current code, one request at a time per model) | `hf_shared`: today's system, one model and one lock | `hf_split`: 1.7B planner + 0.6B executor (layers 1–16), one lock each |
+| **vLLM** (batches concurrent requests) | `vllm_dup`: planner + a **second copy** of 1.7B cut to 16 layers | `vllm_split`: 1.7B planner + 0.6B cut to 16 layers |
+
+Why `vllm_dup` duplicates the weights: vLLM cannot serve an early exit (first 16 layers, hidden state out) and full generation from one copy of the weights without a custom model, so the shared design costs a second copy there. The executor server is a pooling model (last token, no L2 normalisation, final RMSNorm applied = our feature definition) loaded from a copy holding only layers 0–15 (`src/truncate_model.py`; vLLM 0.35 refuses a checkpoint with weights for layers it did not build).
+
+**Feature check** (vLLM executor vs. the Hugging Face fast path, 16 prompts): cosine min **0.9998** for both 1.7B and 0.6B (relative L2 error 1.9% / 1.6%, bfloat16 rounding). The vLLM executors compute the same layer-16 feature.
+
+| setup | robots | executor ms (median / p95) | reflex stall, max ms | planner s / call | tokens / call | s / instruction | instructions / min | peak GPU GB |
+|---|---|---|---|---|---|---|---|---|
+| hf_shared | 1 | 7.8 / 7.9 | 8 | 19.2 | 1,487 | 48.7 | 1.23 | 4.1 |
+| hf_shared | 16 | 7.8 / 8.7 | **134,257** | 110.8 | 1,664 | 598 | 1.10 | 4.3 |
+| hf_split | 1 | 8.1 / 8.6 | 9 | 19.9 | 1,487 | 50.6 | 1.19 | 5.2 |
+| hf_split | 16 | 14.4 / 16.2 | 18 | 195.5 | 1,664 | 490 | 1.09 | 5.4 |
+| vllm_dup | 1 | 7.3 / 7.9 | 8 | 10.0 | 1,340 | 25.6 | 2.34 | 25.8 |
+| vllm_dup | 16 | 12.8 / 20.6 | 23 | 16.4 | 1,567 | 42.3 | 10.17 | 25.4 |
+| vllm_split | 1 | 4.8 / 5.3 | 6 | 10.0 | 1,340 | 25.4 | 2.36 | 23.9 |
+| vllm_split | 16 | 8.0 / 11.8 | 14 | 16.3 | 1,622 | 41.4 | **10.40** | 23.5 |
+
+Reflex stall = longest wait between two consecutive actions of one robot within an instruction step. With 16 robots, planner seconds per call include waiting for the model; Hugging Face runs planner calls one at a time.
+
+Takeaways (measured serving numbers; the FLOP estimates are in the 2026-10-20 entry and are kept separate):
+- **Sharing one Hugging Face model freezes the robots under load.** In `hf_shared` with 16 robots, one robot's 20 s planner call blocks every other robot's next move: the longest wait between two actions was **134 s**, against 18 ms when the executor has its own model (`hf_split`) and ≤ 23 ms on vLLM. Throughput is the same for both Hugging Face setups (~1.1 instructions/min) because planner calls run one at a time either way.
+- **The engine matters far more than sharing.** vLLM is ~1.9× faster per instruction for one robot (25 vs. 49 s; ~7.5 vs. ~13 s per 1,000 planner tokens) and **~9× the throughput with 16 robots** (10.2–10.4 vs. 1.1 instructions/min), because it batches the robots' planner calls. Planning is 97–100% of instruction time in every run except `hf_shared` with 16 robots (there, executor steps spend about half the time waiting for the shared model), so the speed difference comes from the planner's decoding, not the executor.
+- **On vLLM, one shared model vs. two models is nearly a wash.** `vllm_split` vs. `vllm_dup`: 10.4 vs. 10.2 instructions/min, 24 vs. 26 GB, and a faster executor step (8.0 vs. 12.8 ms median at 16 robots; 4.8 vs. 7.3 ms alone). Because vLLM needs a duplicate copy for the early exit, the shared design loses its one remaining advantage (one set of weights in memory).
+- Caveats: vLLM's peak memory includes the cache memory it reserves up front (10.4 GB planner + 7.0 GB executor here), so 24–26 GB is what the setup occupies, not what it needs; the Hugging Face numbers are close to what the weights need. Greedy decoding differs slightly between engines (vLLM wrote ~10% fewer tokens per call for one robot, 1,340 vs. 1,487); 1–4 calls per run hit the 3,072-token limit. One GPU type, one model size, 8 or 16 instructions per run.
