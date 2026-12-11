@@ -425,7 +425,7 @@ Why: the old router (`stale_router.py`) learns from a state + a *random* wrong s
 | hybrid: staleness + every 50 | 10/20 | 11.2 | 93% | 4.1 | 313 | 45% |
 | **realistic-training router > 0.8 (new)** | **12/20** | **7.7** | 87% | 3.5 | 272 | **35%** |
 
-Planner calls per 100 steps: every 25 steps 4.1, old router 2.4, hybrid 3.6, new router 2.8.
+Planner calls per 100 steps: every 25 steps 4.1, old router 2.4, hybrid 3.6, new router 2.8. Figures: `figures/router_calls.png` (calls split into changed vs. repeated), `figures/router_offline.png` (catches vs. false alarms); `python src/plot_router_serve.py`.
 
 Takeaways:
 - **The new router does not fix overplanning.** Calls per episode barely move (8.2 → 7.7; 3.8 → 3.5 in successful episodes), far from the ~3 a perfect trigger would need.
@@ -457,7 +457,7 @@ Why `vllm_dup` duplicates the weights: vLLM cannot serve an early exit (first 16
 | vllm_split | 1 | 4.8 / 5.3 | 6 | 10.0 | 1,340 | 25.4 | 2.36 | 23.9 |
 | vllm_split | 16 | 8.0 / 11.8 | 14 | 16.3 | 1,622 | 41.4 | **10.40** | 23.5 |
 
-Reflex stall = longest wait between two consecutive actions of one robot within an instruction step. With 16 robots, planner seconds per call include waiting for the model; Hugging Face runs planner calls one at a time.
+Figures: `figures/serve_throughput.png`, `figures/serve_stall.png` (`python src/plot_router_serve.py`). Reflex stall = longest wait between two consecutive actions of one robot within an instruction step. With 16 robots, planner seconds per call include waiting for the model; Hugging Face runs planner calls one at a time.
 
 Takeaways (measured serving numbers; the FLOP estimates are in the 2026-10-20 entry and are kept separate):
 - **Sharing one Hugging Face model freezes the robots under load.** In `hf_shared` with 16 robots, one robot's 20 s planner call blocks every other robot's next move: the longest wait between two actions was **134 s**, against 18 ms when the executor has its own model (`hf_split`) and ≤ 23 ms on vLLM. Throughput is the same for both Hugging Face setups (~1.1 instructions/min) because planner calls run one at a time either way.
